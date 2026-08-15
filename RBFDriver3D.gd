@@ -34,7 +34,10 @@ var write_position: bool = true
 var write_rotation: bool = true
 var write_scale: bool = true
 var write_blend_shapes: bool = true
+# Kept for loading scenes saved with the former single-mesh property.
 var blend_shape_mesh_path: NodePath
+var blend_shape_mesh_count: int = 1
+var blend_shape_mesh_paths: Array[NodePath] = []
 
 var pose_animation_name: StringName
 
@@ -121,6 +124,19 @@ func _resize_driven_bones() -> void:
 		driven_bones.pop_back()
 
 
+func _resize_blend_shape_mesh_paths() -> void:
+	blend_shape_mesh_count = max(blend_shape_mesh_count, 0)
+
+	while blend_shape_mesh_paths.size() < blend_shape_mesh_count:
+		blend_shape_mesh_paths.append(NodePath())
+
+	while blend_shape_mesh_paths.size() > blend_shape_mesh_count:
+		blend_shape_mesh_paths.pop_back()
+
+	if not blend_shape_mesh_path.is_empty() and not blend_shape_mesh_paths.is_empty() and blend_shape_mesh_paths[0].is_empty():
+		blend_shape_mesh_paths[0] = blend_shape_mesh_path
+
+
 # Defines custom inspector properties, similar to @export metadata but dynamic.
 func _get_property_list() -> Array[Dictionary]:
 	var properties: Array[Dictionary] = []
@@ -152,7 +168,12 @@ func _get_property_list() -> Array[Dictionary]:
 	_append_bool_property(properties, "driven_bones_Rotation")
 	_append_bool_property(properties, "driven_bones_Scale")
 	_append_bool_property(properties, "driven_bones_ShapeKeys")
-	_append_node_path_property(properties, "driven_bones_ShapeKeyMesh", "MeshInstance3D", true)
+	_append_property_subgroup(properties, "Shape Key Meshes", "driven_bones_ShapeKeyMeshes_")
+	_append_int_range_property(properties, "driven_bones_ShapeKeyMeshes_Count", 0, 256, 1, true)
+
+	for mesh_index in range(blend_shape_mesh_count):
+		_append_node_path_property(properties, "driven_bones_ShapeKeyMeshes_Mesh" + str(mesh_index + 1), "MeshInstance3D", true)
+
 	_append_int_range_property(properties, "driven_bones_Count", 0, 256, 1, true)
 	_append_property_subgroup(properties, "Output Bones", "driven_bones_list_")
 
@@ -302,7 +323,19 @@ func _get(property: StringName) -> Variant:
 		return write_blend_shapes
 
 	if property_name == "driven_bones_ShapeKeyMesh" or property_name == "blend_shape_mesh_path":
+		if not blend_shape_mesh_paths.is_empty():
+			return blend_shape_mesh_paths[0]
+
 		return blend_shape_mesh_path
+
+	if property_name == "driven_bones_ShapeKeyMeshes_Count":
+		return blend_shape_mesh_count
+
+	if property_name.begins_with("driven_bones_ShapeKeyMeshes_Mesh"):
+		var mesh_index := _extract_trailing_number_from_property_name(property_name) - 1
+
+		if mesh_index >= 0 and mesh_index < blend_shape_mesh_paths.size():
+			return blend_shape_mesh_paths[mesh_index]
 
 	if property_name == "driven_bones_Count":
 		return driven_bone_count
@@ -385,14 +418,29 @@ func _set(property: StringName, value: Variant) -> bool:
 
 	if property_name == "driven_bones_Location" or property_name == "write_position":
 		write_position = bool(value)
+
+		if not write_position:
+			_reset_driven_positions()
+
+		_request_editor_refresh()
 		return true
 
 	if property_name == "driven_bones_Rotation" or property_name == "write_rotation":
 		write_rotation = bool(value)
+
+		if not write_rotation:
+			_reset_driven_rotations()
+
+		_request_editor_refresh()
 		return true
 
 	if property_name == "driven_bones_Scale" or property_name == "write_scale":
 		write_scale = bool(value)
+
+		if not write_scale:
+			_reset_driven_scales()
+
+		_request_editor_refresh()
 		return true
 
 	if property_name == "driven_bones_ShapeKeys" or property_name == "write_blend_shapes":
@@ -401,12 +449,37 @@ func _set(property: StringName, value: Variant) -> bool:
 		if not write_blend_shapes:
 			_reset_blend_shapes()
 
+		_request_editor_refresh()
 		return true
 
 	if property_name == "driven_bones_ShapeKeyMesh" or property_name == "blend_shape_mesh_path":
 		blend_shape_mesh_path = value
+		blend_shape_mesh_count = max(blend_shape_mesh_count, 1)
+		_resize_blend_shape_mesh_paths()
+		blend_shape_mesh_paths[0] = blend_shape_mesh_path
 		_rebuild_cache()
 		return true
+
+	if property_name == "driven_bones_ShapeKeyMeshes_Count":
+		blend_shape_mesh_count = max(int(value), 0)
+		_resize_blend_shape_mesh_paths()
+		_request_editor_refresh()
+		_rebuild_cache()
+		return true
+
+	if property_name.begins_with("driven_bones_ShapeKeyMeshes_Mesh"):
+		var mesh_index := _extract_trailing_number_from_property_name(property_name) - 1
+
+		if mesh_index >= 0 and mesh_index < blend_shape_mesh_paths.size():
+			blend_shape_mesh_paths[mesh_index] = value
+
+			if mesh_index == 0:
+				blend_shape_mesh_path = blend_shape_mesh_paths[0]
+
+			_rebuild_cache()
+			return true
+
+		return false
 
 	if property_name == "driven_bones_Count":
 		driven_bone_count = max(int(value), 0)
@@ -456,6 +529,7 @@ func _set(property: StringName, value: Variant) -> bool:
 func _ready() -> void:
 	_resize_driver_bones()
 	_resize_driven_bones()
+	_resize_blend_shape_mesh_paths()
 	_rebuild_cache()
 
 
@@ -555,6 +629,7 @@ func _get_radius_in_distance_units() -> float:
 
 # Rebuilds skeleton, animation, bone index, and pose sample caches.
 func _rebuild_cache() -> void:
+	_resize_blend_shape_mesh_paths()
 	_skeleton = get_skeleton()
 	_animation_player = null
 	_animation = null
@@ -687,6 +762,11 @@ func _resolve_blend_shape_targets() -> void:
 
 	var meshes: Array[MeshInstance3D] = []
 	_collect_descendant_meshes(_skeleton, meshes)
+	var configured_meshes := _get_configured_blend_shape_meshes()
+
+	for configured_mesh in configured_meshes:
+		if not meshes.has(configured_mesh):
+			meshes.append(configured_mesh)
 
 	for track_index in range(_animation.get_track_count()):
 		var track_type := _animation.track_get_type(track_index)
@@ -700,7 +780,7 @@ func _resolve_blend_shape_targets() -> void:
 		if blend_shape_name.is_empty() or not _blend_shape_track_changes(track_index):
 			continue
 
-		var mesh := _find_mesh_for_blend_shape_track(track_path, blend_shape_name, meshes)
+		var mesh := _find_mesh_for_blend_shape_track(track_path, blend_shape_name, meshes, configured_meshes)
 
 		if mesh == null:
 			continue
@@ -773,12 +853,26 @@ func _get_blend_shape_key_value(track_index: int, key_index: int) -> float:
 	return 0.0
 
 
-func _find_mesh_for_blend_shape_track(track_path: NodePath, blend_shape_name: StringName, meshes: Array[MeshInstance3D]) -> MeshInstance3D:
-	if not blend_shape_mesh_path.is_empty():
-		var configured_mesh := get_node_or_null(blend_shape_mesh_path) as MeshInstance3D
+func _get_configured_blend_shape_meshes() -> Array[MeshInstance3D]:
+	var meshes: Array[MeshInstance3D] = []
 
-		if configured_mesh != null and configured_mesh.find_blend_shape_by_name(blend_shape_name) >= 0:
-			return configured_mesh
+	for mesh_path in blend_shape_mesh_paths:
+		if mesh_path.is_empty():
+			continue
+
+		var mesh := get_node_or_null(mesh_path) as MeshInstance3D
+
+		if mesh != null and not meshes.has(mesh):
+			meshes.append(mesh)
+
+	return meshes
+
+
+func _find_mesh_for_blend_shape_track(track_path: NodePath, blend_shape_name: StringName, meshes: Array[MeshInstance3D], configured_meshes: Array[MeshInstance3D]) -> MeshInstance3D:
+	var candidate_meshes := configured_meshes
+
+	if candidate_meshes.is_empty():
+		candidate_meshes = meshes
 
 	var target_path := NodePath(String(track_path.get_concatenated_names()))
 	var animation_root := _get_animation_root()
@@ -786,20 +880,28 @@ func _find_mesh_for_blend_shape_track(track_path: NodePath, blend_shape_name: St
 	if animation_root != null:
 		var target := animation_root.get_node_or_null(target_path) as MeshInstance3D
 
-		if target != null and target.find_blend_shape_by_name(blend_shape_name) >= 0:
+		if target != null and candidate_meshes.has(target) and target.find_blend_shape_by_name(blend_shape_name) >= 0:
 			return target
 
 	if _animation_player != null:
 		var player_relative_target := _animation_player.get_node_or_null(target_path) as MeshInstance3D
 
-		if player_relative_target != null and player_relative_target.find_blend_shape_by_name(blend_shape_name) >= 0:
+		if player_relative_target != null and candidate_meshes.has(player_relative_target) and player_relative_target.find_blend_shape_by_name(blend_shape_name) >= 0:
 			return player_relative_target
 
-	# Imported animations sometimes keep a path rooted differently from the
-	# AnimationPlayer. A unique mesh that owns this shape key is still safe.
+	for scope in [_skeleton, animation_root, _animation_player]:
+		if scope == null:
+			continue
+
+		for mesh in candidate_meshes:
+			if String(scope.get_path_to(mesh)) == String(target_path) and mesh.find_blend_shape_by_name(blend_shape_name) >= 0:
+				return mesh
+
+	# A track with an unresolvable path is safe only when exactly one candidate
+	# owns its shape key. This avoids applying one mesh's corrective to another.
 	var matching_meshes: Array[MeshInstance3D] = []
 
-	for mesh in meshes:
+	for mesh in candidate_meshes:
 		if mesh.find_blend_shape_by_name(blend_shape_name) >= 0:
 			matching_meshes.append(mesh)
 
@@ -1038,6 +1140,30 @@ func _apply_driven_pose(weights: Array[float]) -> void:
 			_skeleton.set_bone_pose_scale(bone_index, blended_pose["scale"])
 
 
+func _reset_driven_positions() -> void:
+	if _skeleton == null:
+		return
+
+	for bone_index in _driven_indices:
+		_skeleton.set_bone_pose_position(bone_index, (_read_rest_pose_from_skeleton(bone_index)["position"] as Vector3))
+
+
+func _reset_driven_rotations() -> void:
+	if _skeleton == null:
+		return
+
+	for bone_index in _driven_indices:
+		_skeleton.set_bone_pose_rotation(bone_index, (_read_rest_pose_from_skeleton(bone_index)["rotation"] as Quaternion))
+
+
+func _reset_driven_scales() -> void:
+	if _skeleton == null:
+		return
+
+	for bone_index in _driven_indices:
+		_skeleton.set_bone_pose_scale(bone_index, (_read_rest_pose_from_skeleton(bone_index)["scale"] as Vector3))
+
+
 func _apply_blend_shapes(weights: Array[float]) -> void:
 	for blend_shape_target_index in range(_blend_shape_targets.size()):
 		var blend_shape_target := _blend_shape_targets[blend_shape_target_index]
@@ -1070,6 +1196,108 @@ func _reset_blend_shapes() -> void:
 				int(blend_shape_target["blend_shape_index"]),
 				float(blend_shape_target["base_value"])
 			)
+
+
+# Restores every correction channel and disables it, so the reset remains
+# visible instead of being immediately reapplied on the next modifier update.
+func reset_corrections() -> void:
+	write_position = false
+	write_rotation = false
+	write_scale = false
+	write_blend_shapes = false
+	_reset_driven_positions()
+	_reset_driven_rotations()
+	_reset_driven_scales()
+	_reset_blend_shapes()
+	_request_editor_refresh()
+
+
+# Fills driven bones from every transform track in the pose animation, while
+# deliberately excluding the configured driver bones.
+func auto_set_driven_bones() -> int:
+	_rebuild_cache()
+
+	if _skeleton == null or _animation == null:
+		return 0
+
+	var driver_bone_names: Dictionary = {}
+
+	for bone_name in driver_bones:
+		if not String(bone_name).is_empty():
+			driver_bone_names[String(bone_name)] = true
+
+	var detected_bones: Array[StringName] = []
+
+	for bone_index in range(_skeleton.get_bone_count()):
+		var bone_name := _skeleton.get_bone_name(bone_index)
+
+		if driver_bone_names.has(bone_name):
+			continue
+
+		if _find_bone_track(bone_index, Animation.TYPE_POSITION_3D) >= 0 \
+				or _find_bone_track(bone_index, Animation.TYPE_ROTATION_3D) >= 0 \
+				or _find_bone_track(bone_index, Animation.TYPE_SCALE_3D) >= 0:
+			detected_bones.append(StringName(bone_name))
+
+	driven_bones = detected_bones
+	driven_bone_count = driven_bones.size()
+	_rebuild_cache()
+	_request_editor_refresh()
+	return driven_bones.size()
+
+
+# Fills the mesh list from changing blend-shape tracks in the pose animation.
+func detect_blend_shape_meshes() -> int:
+	_rebuild_cache()
+
+	if _skeleton == null or _animation == null:
+		return 0
+
+	var available_meshes: Array[MeshInstance3D] = []
+	_collect_descendant_meshes(_skeleton, available_meshes)
+	var animation_root := _get_animation_root()
+
+	if animation_root != null:
+		var animation_root_meshes: Array[MeshInstance3D] = []
+		_collect_descendant_meshes(animation_root, animation_root_meshes)
+
+		for mesh in animation_root_meshes:
+			if not available_meshes.has(mesh):
+				available_meshes.append(mesh)
+
+	var detected_meshes: Array[MeshInstance3D] = []
+
+	for track_index in range(_animation.get_track_count()):
+		var track_type := _animation.track_get_type(track_index)
+
+		if track_type != Animation.TYPE_BLEND_SHAPE and track_type != Animation.TYPE_VALUE:
+			continue
+
+		var track_path := _animation.track_get_path(track_index)
+		var blend_shape_name := _get_blend_shape_name_from_track_path(track_path, track_type)
+
+		if blend_shape_name.is_empty() or not _blend_shape_track_changes(track_index):
+			continue
+
+		var mesh := _find_mesh_for_blend_shape_track(track_path, blend_shape_name, available_meshes, [])
+
+		if mesh != null and not detected_meshes.has(mesh):
+			detected_meshes.append(mesh)
+
+	blend_shape_mesh_count = detected_meshes.size()
+	blend_shape_mesh_paths.clear()
+
+	for mesh in detected_meshes:
+		blend_shape_mesh_paths.append(get_path_to(mesh))
+
+	if blend_shape_mesh_paths.is_empty():
+		blend_shape_mesh_path = NodePath()
+	else:
+		blend_shape_mesh_path = blend_shape_mesh_paths[0]
+
+	_rebuild_cache()
+	_request_editor_refresh()
+	return blend_shape_mesh_paths.size()
 
 
 # MAIN_RBF_CODE helper: blend one driven bone from weighted pose samples.
