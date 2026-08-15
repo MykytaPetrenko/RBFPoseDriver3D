@@ -33,6 +33,8 @@ var driven_bone_count: int = 1
 var write_position: bool = true
 var write_rotation: bool = true
 var write_scale: bool = true
+var write_blend_shapes: bool = true
+var blend_shape_mesh_path: NodePath
 
 var pose_animation_name: StringName
 
@@ -56,6 +58,7 @@ var _bone_names_cache: Array[StringName] = []
 
 var _driver_indices: Array[int] = []
 var _driven_indices: Array[int] = []
+var _blend_shape_targets: Array[Dictionary] = []
 
 var _samples: Array[Dictionary] = []
 var _sample_labels: Array[String] = []
@@ -148,6 +151,8 @@ func _get_property_list() -> Array[Dictionary]:
 	_append_bool_property(properties, "driven_bones_Location")
 	_append_bool_property(properties, "driven_bones_Rotation")
 	_append_bool_property(properties, "driven_bones_Scale")
+	_append_bool_property(properties, "driven_bones_ShapeKeys")
+	_append_node_path_property(properties, "driven_bones_ShapeKeyMesh", "MeshInstance3D", true)
 	_append_int_range_property(properties, "driven_bones_Count", 0, 256, 1, true)
 	_append_property_subgroup(properties, "Output Bones", "driven_bones_list_")
 
@@ -293,6 +298,12 @@ func _get(property: StringName) -> Variant:
 	if property_name == "driven_bones_Scale" or property_name == "write_scale":
 		return write_scale
 
+	if property_name == "driven_bones_ShapeKeys" or property_name == "write_blend_shapes":
+		return write_blend_shapes
+
+	if property_name == "driven_bones_ShapeKeyMesh" or property_name == "blend_shape_mesh_path":
+		return blend_shape_mesh_path
+
 	if property_name == "driven_bones_Count":
 		return driven_bone_count
 
@@ -384,6 +395,19 @@ func _set(property: StringName, value: Variant) -> bool:
 		write_scale = bool(value)
 		return true
 
+	if property_name == "driven_bones_ShapeKeys" or property_name == "write_blend_shapes":
+		write_blend_shapes = bool(value)
+
+		if not write_blend_shapes:
+			_reset_blend_shapes()
+
+		return true
+
+	if property_name == "driven_bones_ShapeKeyMesh" or property_name == "blend_shape_mesh_path":
+		blend_shape_mesh_path = value
+		_rebuild_cache()
+		return true
+
 	if property_name == "driven_bones_Count":
 		driven_bone_count = max(int(value), 0)
 		_resize_driven_bones()
@@ -460,6 +484,9 @@ func _process_modification_with_delta(delta: float) -> void:
 
 	# step 3: apply the blended pose to driven bones.
 	_apply_driven_pose(weights)
+
+	if write_blend_shapes:
+		_apply_blend_shapes(weights)
 
 
 func _extract_trailing_number_from_property_name(property_name: String) -> int:
@@ -565,6 +592,7 @@ func _rebuild_cache() -> void:
 		return
 
 	_resolve_bones()
+	_resolve_blend_shape_targets()
 	_rebuild_pose_cache()
 	_cache_is_valid = not _samples.is_empty()
 	_request_editor_refresh()
@@ -649,6 +677,150 @@ func _resolve_bones() -> void:
 			push_warning("RbfPoseDriver3D: driven bone not found: " + String(bone_name))
 
 
+# Finds blend-shape tracks whose value changes in the selected pose animation.
+# A static track is deliberately ignored: it is not a corrective driven by this RBF.
+func _resolve_blend_shape_targets() -> void:
+	_blend_shape_targets.clear()
+
+	if _skeleton == null or _animation == null:
+		return
+
+	var meshes: Array[MeshInstance3D] = []
+	_collect_descendant_meshes(_skeleton, meshes)
+
+	for track_index in range(_animation.get_track_count()):
+		var track_type := _animation.track_get_type(track_index)
+
+		if track_type != Animation.TYPE_BLEND_SHAPE and track_type != Animation.TYPE_VALUE:
+			continue
+
+		var track_path := _animation.track_get_path(track_index)
+		var blend_shape_name := _get_blend_shape_name_from_track_path(track_path, track_type)
+
+		if blend_shape_name.is_empty() or not _blend_shape_track_changes(track_index):
+			continue
+
+		var mesh := _find_mesh_for_blend_shape_track(track_path, blend_shape_name, meshes)
+
+		if mesh == null:
+			continue
+
+		var blend_shape_index := mesh.find_blend_shape_by_name(blend_shape_name)
+
+		if blend_shape_index < 0:
+			continue
+
+		_blend_shape_targets.append({
+			"mesh": mesh,
+			"blend_shape_index": blend_shape_index,
+			"track_index": track_index,
+			"track_type": track_type,
+			"base_value": mesh.get_blend_shape_value(blend_shape_index)
+		})
+
+
+func _collect_descendant_meshes(node: Node, meshes: Array[MeshInstance3D]) -> void:
+	for child in node.get_children():
+		if child is MeshInstance3D:
+			meshes.append(child)
+
+		_collect_descendant_meshes(child, meshes)
+
+
+func _get_blend_shape_name_from_track_path(track_path: NodePath, track_type: int) -> StringName:
+	var property_path := String(track_path.get_concatenated_subnames())
+	var blend_shape_prefix := "blend_shapes/"
+
+	# Imported glTF blend-shape tracks are `mesh:Key 1`. Unlike value tracks,
+	# their subname is the shape-key name itself, not `blend_shapes/Key 1`.
+	if track_type == Animation.TYPE_BLEND_SHAPE:
+		return StringName(property_path.trim_prefix(blend_shape_prefix))
+
+	var blend_shape_offset := property_path.find(blend_shape_prefix)
+
+	if blend_shape_offset < 0:
+		blend_shape_offset = String(track_path).find(blend_shape_prefix)
+
+		if blend_shape_offset < 0:
+			return StringName()
+
+		property_path = String(track_path).substr(blend_shape_offset)
+
+	return StringName(property_path.trim_prefix(blend_shape_prefix))
+
+
+func _blend_shape_track_changes(track_index: int) -> bool:
+	var key_count := _animation.track_get_key_count(track_index)
+
+	if key_count < 2:
+		return false
+
+	var first_value := _get_blend_shape_key_value(track_index, 0)
+
+	for key_index in range(1, key_count):
+		if absf(_get_blend_shape_key_value(track_index, key_index) - first_value) > 0.000001:
+			return true
+
+	return false
+
+
+func _get_blend_shape_key_value(track_index: int, key_index: int) -> float:
+	var value: Variant = _animation.track_get_key_value(track_index, key_index)
+
+	if value is float or value is int:
+		return float(value)
+
+	return 0.0
+
+
+func _find_mesh_for_blend_shape_track(track_path: NodePath, blend_shape_name: StringName, meshes: Array[MeshInstance3D]) -> MeshInstance3D:
+	if not blend_shape_mesh_path.is_empty():
+		var configured_mesh := get_node_or_null(blend_shape_mesh_path) as MeshInstance3D
+
+		if configured_mesh != null and configured_mesh.find_blend_shape_by_name(blend_shape_name) >= 0:
+			return configured_mesh
+
+	var target_path := NodePath(String(track_path.get_concatenated_names()))
+	var animation_root := _get_animation_root()
+
+	if animation_root != null:
+		var target := animation_root.get_node_or_null(target_path) as MeshInstance3D
+
+		if target != null and target.find_blend_shape_by_name(blend_shape_name) >= 0:
+			return target
+
+	if _animation_player != null:
+		var player_relative_target := _animation_player.get_node_or_null(target_path) as MeshInstance3D
+
+		if player_relative_target != null and player_relative_target.find_blend_shape_by_name(blend_shape_name) >= 0:
+			return player_relative_target
+
+	# Imported animations sometimes keep a path rooted differently from the
+	# AnimationPlayer. A unique mesh that owns this shape key is still safe.
+	var matching_meshes: Array[MeshInstance3D] = []
+
+	for mesh in meshes:
+		if mesh.find_blend_shape_by_name(blend_shape_name) >= 0:
+			matching_meshes.append(mesh)
+
+	if matching_meshes.size() == 1:
+		return matching_meshes[0]
+
+	return null
+
+
+func _get_animation_root() -> Node:
+	if _animation_player == null:
+		return null
+
+	var root_path := _animation_player.get_root_node()
+
+	if root_path.is_empty():
+		return _animation_player
+
+	return _animation_player.get_node_or_null(root_path)
+
+
 # Rebuilds animation pose samples used for runtime blending.
 func _rebuild_pose_cache() -> void:
 	_samples.clear()
@@ -657,7 +829,7 @@ func _rebuild_pose_cache() -> void:
 	if _skeleton == null or _animation == null:
 		return
 
-	if _driver_indices.is_empty() or _driven_indices.is_empty():
+	if _driver_indices.is_empty() or (_driven_indices.is_empty() and _blend_shape_targets.is_empty()):
 		return
 
 	var sample_times := _collect_sample_times()
@@ -676,7 +848,8 @@ func _make_animation_sample(sample_time: float) -> Dictionary:
 	var sample := {
 		"time": sample_time,
 		"drivers": {},
-		"driven": {}
+		"driven": {},
+		"blend_shapes": []
 	}
 
 	for bone_index in _driver_indices:
@@ -684,6 +857,9 @@ func _make_animation_sample(sample_time: float) -> Dictionary:
 
 	for bone_index in _driven_indices:
 		sample["driven"][bone_index] = _read_pose_from_animation(bone_index, sample_time)
+
+	for blend_shape_target in _blend_shape_targets:
+		sample["blend_shapes"].append(_read_blend_shape_value(blend_shape_target, sample_time))
 
 	return sample
 
@@ -781,6 +957,20 @@ func _track_path_targets_bone(track_path: String, bone_name: String) -> bool:
 	return track_path == bone_name or track_path.ends_with(":" + bone_name)
 
 
+func _read_blend_shape_value(blend_shape_target: Dictionary, time: float) -> float:
+	var track_index := int(blend_shape_target["track_index"])
+
+	if int(blend_shape_target["track_type"]) == Animation.TYPE_BLEND_SHAPE:
+		return _animation.blend_shape_track_interpolate(track_index, time)
+
+	var value: Variant = _animation.value_track_interpolate(track_index, time)
+
+	if value is float or value is int:
+		return float(value)
+
+	return 0.0
+
+
 # MAIN_RBF_CODE step 1: calculate raw sample weights from driver distance.
 func _calculate_weights() -> Array[float]:
 	var raw_weights: Array[float] = []
@@ -846,6 +1036,40 @@ func _apply_driven_pose(weights: Array[float]) -> void:
 
 		if write_scale:
 			_skeleton.set_bone_pose_scale(bone_index, blended_pose["scale"])
+
+
+func _apply_blend_shapes(weights: Array[float]) -> void:
+	for blend_shape_target_index in range(_blend_shape_targets.size()):
+		var blend_shape_target := _blend_shape_targets[blend_shape_target_index]
+		var mesh := blend_shape_target["mesh"] as MeshInstance3D
+
+		if mesh == null:
+			continue
+
+		var base_value := float(blend_shape_target["base_value"])
+		var blended_delta := 0.0
+
+		for sample_index in range(_samples.size()):
+			if sample_index >= weights.size() or weights[sample_index] <= 0.000001:
+				continue
+
+			var sample_values := _samples[sample_index]["blend_shapes"] as Array
+
+			if blend_shape_target_index < sample_values.size():
+				blended_delta += (float(sample_values[blend_shape_target_index]) - base_value) * weights[sample_index]
+
+		mesh.set_blend_shape_value(int(blend_shape_target["blend_shape_index"]), base_value + blended_delta)
+
+
+func _reset_blend_shapes() -> void:
+	for blend_shape_target in _blend_shape_targets:
+		var mesh := blend_shape_target["mesh"] as MeshInstance3D
+
+		if mesh != null:
+			mesh.set_blend_shape_value(
+				int(blend_shape_target["blend_shape_index"]),
+				float(blend_shape_target["base_value"])
+			)
 
 
 # MAIN_RBF_CODE helper: blend one driven bone from weighted pose samples.
