@@ -1315,6 +1315,98 @@ func auto_set_driven_bones() -> int:
 	return driven_bones.size()
 
 
+# Disables near-identical sampled poses, then converts each remaining pose's
+# closest-neighbour distance into one shared radius and per-pose multipliers.
+# duplicate_tolerance uses scene units in Translate mode and degrees in Rotate.
+func smart_set_radii(radius_factor: float, duplicate_tolerance: float) -> Dictionary:
+	_rebuild_cache()
+
+	var result := {
+		"kept": 0,
+		"duplicates": 0,
+		"radius": 0.0,
+		"success": false
+	}
+
+	if _samples.size() < 2:
+		return result
+
+	var factor := maxf(radius_factor, 0.0001)
+	var tolerance := maxf(duplicate_tolerance, 0.0)
+
+	if driver_mode == DriverMode.ROTATE:
+		tolerance = deg_to_rad(tolerance)
+
+	# Start from a clean analysis every time; the utility owns the enabled and
+	# radius multiplier values it creates.
+	_pending_sample_enabled.clear()
+	_pending_sample_radius_multipliers.clear()
+	_sync_sample_settings()
+
+	for sample_index in range(_samples.size()):
+		sample_enabled[sample_index] = true
+		sample_radius_multipliers[sample_index] = 1.0
+
+	var kept_indices: Array[int] = []
+
+	for sample_index in range(_samples.size()):
+		var is_duplicate := false
+
+		for kept_index in kept_indices:
+			if _calculate_driver_pose_distance(_samples[sample_index], _samples[kept_index]) <= tolerance:
+				is_duplicate = true
+				break
+
+		if is_duplicate:
+			sample_enabled[sample_index] = false
+			result["duplicates"] = int(result["duplicates"]) + 1
+		else:
+			kept_indices.append(sample_index)
+
+	result["kept"] = kept_indices.size()
+
+	if kept_indices.size() < 2:
+		_request_editor_refresh()
+		return result
+
+	var individual_radii: Array[float] = []
+	var radius_total := 0.0
+
+	for sample_index in kept_indices:
+		var closest_distance := 1.0e20
+
+		for other_index in kept_indices:
+			if other_index == sample_index:
+				continue
+
+			closest_distance = minf(
+				closest_distance,
+				_calculate_driver_pose_distance(_samples[sample_index], _samples[other_index])
+			)
+
+		var individual_radius := maxf(closest_distance * factor, 0.0001)
+		individual_radii.append(individual_radius)
+		radius_total += individual_radius
+
+	var shared_radius := radius_total / float(individual_radii.size())
+
+	for kept_position in range(kept_indices.size()):
+		var sample_index := kept_indices[kept_position]
+		sample_radius_multipliers[sample_index] = individual_radii[kept_position] / shared_radius
+
+	if driver_mode == DriverMode.ROTATE:
+		rotation_radius_degrees = rad_to_deg(shared_radius)
+		result["radius"] = rotation_radius_degrees
+	else:
+		radius = shared_radius
+		result["radius"] = radius
+
+	_clear_weight_smoothing()
+	result["success"] = true
+	_request_editor_refresh()
+	return result
+
+
 # Fills the mesh list from changing blend-shape tracks in the pose animation.
 func detect_blend_shape_meshes() -> int:
 	_rebuild_cache()
@@ -1413,6 +1505,30 @@ func _blend_driven_bone_pose(bone_index: int, weights: Array[float]) -> Dictiona
 		"rotation": final_rotation,
 		"scale": final_scale
 	}
+
+
+# Measures two stored driver poses with the same metric used by the RBF solver.
+func _calculate_driver_pose_distance(first_sample: Dictionary, second_sample: Dictionary) -> float:
+	var distance_squared := 0.0
+	var first_drivers := first_sample["drivers"] as Dictionary
+	var second_drivers := second_sample["drivers"] as Dictionary
+
+	for bone_index in _driver_indices:
+		var first_pose := first_drivers[bone_index] as Dictionary
+		var second_pose := second_drivers[bone_index] as Dictionary
+		var distance := 0.0
+
+		if driver_mode == DriverMode.TRANSLATE:
+			distance = (first_pose["position"] as Vector3).distance_to(second_pose["position"] as Vector3)
+		else:
+			distance = _quaternion_angle(
+				first_pose["rotation"] as Quaternion,
+				second_pose["rotation"] as Quaternion
+			)
+
+		distance_squared += distance * distance
+
+	return sqrt(distance_squared)
 
 
 # MAIN_RBF_CODE helper: measure current driver pose distance from one sample.
