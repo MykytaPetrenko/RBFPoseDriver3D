@@ -1315,37 +1315,35 @@ func auto_set_driven_bones() -> int:
 	return driven_bones.size()
 
 
-# Disables near-identical sampled poses, then converts each remaining pose's
-# closest-neighbour distance into one shared radius and per-pose multipliers.
+# Disables every repeated driver pose and keeps the earliest occurrence.
 # duplicate_tolerance uses scene units in Translate mode and degrees in Rotate.
-func smart_set_radii(radius_factor: float, duplicate_tolerance: float) -> Dictionary:
+func disable_duplicate_poses(duplicate_tolerance: float) -> Dictionary:
 	_rebuild_cache()
 
+	var disabled_labels: Array[String] = []
 	var result := {
 		"kept": 0,
 		"duplicates": 0,
-		"radius": 0.0,
+		"disabled_labels": disabled_labels,
 		"success": false
 	}
 
-	if _samples.size() < 2:
+	if _samples.is_empty():
 		return result
 
-	var factor := maxf(radius_factor, 0.0001)
 	var tolerance := maxf(duplicate_tolerance, 0.0)
 
 	if driver_mode == DriverMode.ROTATE:
 		tolerance = deg_to_rad(tolerance)
 
-	# Start from a clean analysis every time; the utility owns the enabled and
-	# radius multiplier values it creates.
+	# This action owns all enable switches: begin with every sample active,
+	# then turn off each later occurrence of a duplicate driver pose.
 	_pending_sample_enabled.clear()
-	_pending_sample_radius_multipliers.clear()
 	_sync_sample_settings()
 
 	for sample_index in range(_samples.size()):
 		sample_enabled[sample_index] = true
-		sample_radius_multipliers[sample_index] = 1.0
+		_pending_sample_enabled[sample_index] = true
 
 	var kept_indices: Array[int] = []
 
@@ -1353,29 +1351,56 @@ func smart_set_radii(radius_factor: float, duplicate_tolerance: float) -> Dictio
 		var is_duplicate := false
 
 		for kept_index in kept_indices:
-			if _calculate_driver_pose_distance(_samples[sample_index], _samples[kept_index]) <= tolerance:
+			var distance := _calculate_driver_pose_distance(_samples[sample_index], _samples[kept_index])
+
+			if distance <= tolerance:
 				is_duplicate = true
 				break
 
 		if is_duplicate:
 			sample_enabled[sample_index] = false
-			result["duplicates"] = int(result["duplicates"]) + 1
+			_pending_sample_enabled[sample_index] = false
+			disabled_labels.append(_sample_labels[sample_index])
 		else:
 			kept_indices.append(sample_index)
 
 	result["kept"] = kept_indices.size()
+	result["duplicates"] = disabled_labels.size()
+	result["success"] = true
+	_clear_weight_smoothing()
+	_request_editor_refresh()
+	return result
 
-	if kept_indices.size() < 2:
-		_request_editor_refresh()
+
+# Finds per-pose radii only among currently active samples. It deliberately
+# never modifies the pose enable switches.
+func smart_set_radii(radius_factor: float) -> Dictionary:
+	_rebuild_cache()
+
+	var result := {
+		"active": 0,
+		"radius": 0.0,
+		"success": false
+	}
+	var active_indices: Array[int] = []
+
+	for sample_index in range(_samples.size()):
+		if sample_enabled[sample_index]:
+			active_indices.append(sample_index)
+
+	result["active"] = active_indices.size()
+
+	if active_indices.size() < 2:
 		return result
 
+	var factor := maxf(radius_factor, 0.0001)
 	var individual_radii: Array[float] = []
 	var radius_total := 0.0
 
-	for sample_index in kept_indices:
+	for sample_index in active_indices:
 		var closest_distance := 1.0e20
 
-		for other_index in kept_indices:
+		for other_index in active_indices:
 			if other_index == sample_index:
 				continue
 
@@ -1390,9 +1415,11 @@ func smart_set_radii(radius_factor: float, duplicate_tolerance: float) -> Dictio
 
 	var shared_radius := radius_total / float(individual_radii.size())
 
-	for kept_position in range(kept_indices.size()):
-		var sample_index := kept_indices[kept_position]
-		sample_radius_multipliers[sample_index] = individual_radii[kept_position] / shared_radius
+	for active_position in range(active_indices.size()):
+		var sample_index := active_indices[active_position]
+		var multiplier := individual_radii[active_position] / shared_radius
+		sample_radius_multipliers[sample_index] = multiplier
+		_pending_sample_radius_multipliers[sample_index] = multiplier
 
 	if driver_mode == DriverMode.ROTATE:
 		rotation_radius_degrees = rad_to_deg(shared_radius)
