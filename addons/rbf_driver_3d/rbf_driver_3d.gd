@@ -29,6 +29,9 @@ var normalization_mode: NormalizationMode = NormalizationMode.ALWAYS
 var pose_sample_fps: float = 24.0
 var driver_bone_count: int = 1
 var driven_bone_count: int = 1
+# Smooths only decreasing, normalized RBF weights. Increases remain immediate.
+var decrease_lerp_enabled: bool = true
+var decrease_lerp_speed: float = 8.0
 
 var write_position: bool = true
 var write_rotation: bool = true
@@ -65,6 +68,9 @@ var _blend_shape_targets: Array[Dictionary] = []
 
 var _samples: Array[Dictionary] = []
 var _sample_labels: Array[String] = []
+
+# Runtime-only state for post-normalization decreasing-weight smoothing.
+var _smoothed_weights: Array[float] = []
 
 var _cache_is_valid := false
 
@@ -154,6 +160,11 @@ func _get_property_list() -> Array[Dictionary]:
 
 	_append_enum_property(properties, "normalization_mode", ["Above One:1", "Always:2", "None:3"])
 	_append_float_range_property(properties, "pose_sample_fps", 1.0, 240.0, 1.0)
+	_append_property_group(properties, "Decrease Lerp", "decrease_lerp_")
+	_append_bool_property(properties, "decrease_lerp_enabled")
+
+	if decrease_lerp_enabled:
+		_append_float_range_property(properties, "decrease_lerp_speed", 0.01, 60.0, 0.01)
 
 	_append_property_group(properties, "Driver Source", "driver_bones_")
 	_append_int_range_property(properties, "driver_bones_Count", 0, 3, 1, true)
@@ -301,6 +312,12 @@ func _get(property: StringName) -> Variant:
 	if property_name == "pose_sample_fps":
 		return pose_sample_fps
 
+	if property_name == "decrease_lerp_enabled":
+		return decrease_lerp_enabled
+
+	if property_name == "decrease_lerp_speed":
+		return decrease_lerp_speed
+
 	if property_name == "driver_bones_Count":
 		return driver_bone_count
 
@@ -401,6 +418,16 @@ func _set(property: StringName, value: Variant) -> bool:
 		_rebuild_cache()
 		return true
 
+	if property_name == "decrease_lerp_enabled":
+		decrease_lerp_enabled = bool(value)
+		_clear_weight_smoothing()
+		_request_editor_refresh()
+		return true
+
+	if property_name == "decrease_lerp_speed":
+		decrease_lerp_speed = maxf(float(value), 0.01)
+		return true
+
 	if property_name == "driver_bones_Count":
 		driver_bone_count = clampi(int(value), 0, MAX_DRIVER_BONES)
 		_resize_driver_bones()
@@ -418,6 +445,7 @@ func _set(property: StringName, value: Variant) -> bool:
 
 	if property_name == "driven_bones_Location" or property_name == "write_position":
 		write_position = bool(value)
+		_clear_weight_smoothing()
 
 		if not write_position:
 			_reset_driven_positions()
@@ -427,6 +455,7 @@ func _set(property: StringName, value: Variant) -> bool:
 
 	if property_name == "driven_bones_Rotation" or property_name == "write_rotation":
 		write_rotation = bool(value)
+		_clear_weight_smoothing()
 
 		if not write_rotation:
 			_reset_driven_rotations()
@@ -436,6 +465,7 @@ func _set(property: StringName, value: Variant) -> bool:
 
 	if property_name == "driven_bones_Scale" or property_name == "write_scale":
 		write_scale = bool(value)
+		_clear_weight_smoothing()
 
 		if not write_scale:
 			_reset_driven_scales()
@@ -445,6 +475,7 @@ func _set(property: StringName, value: Variant) -> bool:
 
 	if property_name == "driven_bones_ShapeKeys" or property_name == "write_blend_shapes":
 		write_blend_shapes = bool(value)
+		_clear_weight_smoothing()
 
 		if not write_blend_shapes:
 			_reset_blend_shapes()
@@ -556,7 +587,11 @@ func _process_modification_with_delta(delta: float) -> void:
 	if weights.is_empty():
 		return
 
-	# step 3: apply the blended pose to driven bones.
+	# Step 2b: post-normalization smoothing. An increasing weight is applied
+	# immediately; a decreasing one lerps down but never below the RBF result.
+	weights = _smooth_decreasing_weights(weights, delta)
+
+	# step 3: apply the blended pose to driven bones and shape keys.
 	_apply_driven_pose(weights)
 
 	if write_blend_shapes:
@@ -629,6 +664,7 @@ func _get_radius_in_distance_units() -> float:
 
 # Rebuilds skeleton, animation, bone index, and pose sample caches.
 func _rebuild_cache() -> void:
+	_clear_weight_smoothing()
 	_resize_blend_shape_mesh_paths()
 	_skeleton = get_skeleton()
 	_animation_player = null
@@ -1164,6 +1200,38 @@ func _reset_driven_scales() -> void:
 		_skeleton.set_bone_pose_scale(bone_index, (_read_rest_pose_from_skeleton(bone_index)["scale"] as Vector3))
 
 
+func _smooth_decreasing_weights(weights: Array[float], delta: float) -> Array[float]:
+	if not decrease_lerp_enabled:
+		_clear_weight_smoothing()
+		return weights
+
+	if _smoothed_weights.size() != weights.size():
+		_smoothed_weights = weights.duplicate()
+		return weights
+
+	# Editor modifier updates can arrive with a zero delta, so use one nominal
+	# 60 Hz step there instead of leaving a decreasing weight frozen forever.
+	var step := delta if delta > 0.000001 else (1.0 / 60.0)
+	var interpolation := clampf(decrease_lerp_speed * step, 0.0, 1.0)
+	var smoothed_weights: Array[float] = []
+
+	for weight_index in range(weights.size()):
+		var new_rbf_normalized_value := weights[weight_index]
+		var previous_value := _smoothed_weights[weight_index]
+		var lerped_value := lerpf(previous_value, new_rbf_normalized_value, interpolation)
+		# Increases are immediate. For decreases, max() keeps the smoothed
+		# value from falling below the current normalized RBF value.
+		var output_value := maxf(new_rbf_normalized_value, lerped_value)
+		smoothed_weights.append(output_value)
+
+	_smoothed_weights = smoothed_weights
+	return smoothed_weights
+
+
+func _clear_weight_smoothing() -> void:
+	_smoothed_weights.clear()
+
+
 func _apply_blend_shapes(weights: Array[float]) -> void:
 	for blend_shape_target_index in range(_blend_shape_targets.size()):
 		var blend_shape_target := _blend_shape_targets[blend_shape_target_index]
@@ -1209,6 +1277,7 @@ func reset_corrections() -> void:
 	_reset_driven_rotations()
 	_reset_driven_scales()
 	_reset_blend_shapes()
+	_clear_weight_smoothing()
 	_request_editor_refresh()
 
 
